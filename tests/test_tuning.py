@@ -92,3 +92,29 @@ def test_objective_weights_the_minority_class_like_final_training(raw_training_d
     expected = train_module.positive_class_weight(y_train)
     assert expected > 1.0, "the sample data is imbalanced, so the weight must exceed 1"
     assert seen and all(w == pytest.approx(expected) for w in seen)
+
+
+def test_build_study_tuning_is_reproducible():
+    """build_study seeds the sampler, so a rerun samples the same trials and
+    lands on the same best params. optuna.create_study alone drew a fresh
+    sampler seed each run, which made `optimize: true` non-deterministic."""
+
+    def score(trial):
+        # Mixed int/float space like the real objective samples over.
+        x = trial.suggest_float("x", -5.0, 5.0)
+        n = trial.suggest_int("n", 10, 400)
+        return -(x**2) + n / 100.0
+
+    first = train_module.build_study(random_state=42)
+    first.optimize(score, n_trials=15)
+
+    second = train_module.build_study(random_state=42)
+    second.optimize(score, n_trials=15)
+
+    assert [t.params for t in first.trials] == [t.params for t in second.trials]
+    assert first.best_params == second.best_params
+
+    # The seed is wired through, not ignored: a different one explores elsewhere.
+    other = train_module.build_study(random_state=1234)
+    other.optimize(score, n_trials=15)
+    assert [t.params for t in other.trials] != [t.params for t in first.trials]

@@ -84,6 +84,19 @@ def positive_class_weight(y_train) -> float:
     return n_neg / n_pos
 
 
+def build_study(random_state: int) -> optuna.Study:
+    """Create the tuning study with a seeded sampler.
+
+    The split, the CV folds and the classifier all run off random_state, but
+    optuna.create_study defaults to a sampler that seeds itself from entropy,
+    so repeated `optimize: true` runs sampled different params and landed on
+    different best params from the same data. Seed the sampler off the same
+    random_state so tuning is reproducible like the rest of the pipeline.
+    """
+    sampler = optuna.samplers.TPESampler(seed=random_state)
+    return optuna.create_study(direction="maximize", sampler=sampler)
+
+
 def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
     """Run the full training pipeline."""
     config = load_config(config_path)
@@ -128,7 +141,7 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
     # Hyperparameter optimization
     if cfg_train.get("optimize", False):
         logger.info("Running Optuna optimization with %d trials", cfg_train["n_trials"])
-        study = optuna.create_study(direction="maximize")
+        study = build_study(cfg_train["random_state"])
         study.optimize(
             lambda trial: objective(
                 trial,
