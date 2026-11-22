@@ -32,6 +32,7 @@ def objective(
     numerical_cols: list[str],
     categorical_cols: list[str],
     cv_folds: int,
+    scale_pos_weight: float | None = None,
 ) -> float:
     """Optuna objective for XGBoost hyperparameter tuning.
 
@@ -55,8 +56,9 @@ def objective(
 
     # Weight the churn class the same way the final model will, so tuning scores
     # the model that ships rather than an unweighted stand-in and does not pick
-    # params that only look good without the reweighting.
-    pos_weight = positive_class_weight(y_train)
+    # params that only look good without the reweighting. A config-pinned weight
+    # is passed in; without one, fall back to the training split's ratio.
+    pos_weight = scale_pos_weight if scale_pos_weight is not None else positive_class_weight(y_train)
 
     pipeline = Pipeline(
         [
@@ -82,6 +84,20 @@ def positive_class_weight(y_train) -> float:
     if n_pos == 0 or n_neg == 0:
         return 1.0
     return n_neg / n_pos
+
+
+def resolve_scale_pos_weight(configured, y_train) -> float:
+    """Pick the scale_pos_weight to train with: the config value if pinned.
+
+    The imbalance correction is a class-weight decision, independent of which
+    hyperparameters tuning settles on. Reading it only in the fixed-param path
+    meant `optimize: true` dropped a value pinned under model.params and fell
+    back to the computed ratio in both the Optuna objective and the final fit,
+    so pinning 1 to switch reweighting off did nothing once tuning was on.
+    """
+    if configured is not None:
+        return float(configured)
+    return positive_class_weight(y_train)
 
 
 def build_study(random_state: int) -> optuna.Study:
@@ -138,6 +154,10 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
     X_train = transformer.fit_transform(X_train_raw)
     X_test = transformer.transform(X_test_raw)
 
+    # The class weight to train with, pinned in the config or computed from the
+    # split. Resolved once so tuning and the final fit use the same value.
+    pos_weight = resolve_scale_pos_weight(cfg_model["params"].get("scale_pos_weight"), y_train)
+
     # Hyperparameter optimization
     if cfg_train.get("optimize", False):
         logger.info("Running Optuna optimization with %d trials", cfg_train["n_trials"])
@@ -150,6 +170,7 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
                 cfg_feat["numerical"],
                 cfg_feat["categorical"],
                 cfg_train["cv_folds"],
+                pos_weight,
             ),
             n_trials=cfg_train["n_trials"],
         )
@@ -165,9 +186,10 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
     final_params = dict(best_params)
     final_params.setdefault("eval_metric", "logloss")
     final_params.setdefault("random_state", 42)
-    # Counterweight the churn/no-churn imbalance unless the config pins a value.
-    # Read off the training split, so the held-out test rows stay untouched.
-    final_params.setdefault("scale_pos_weight", positive_class_weight(y_train))
+    # Counterweight the churn/no-churn imbalance. The optimize path starts from
+    # Optuna's best_params, which never carry scale_pos_weight, so fill in the
+    # resolved value (config-pinned or computed off the training split) here too.
+    final_params.setdefault("scale_pos_weight", pos_weight)
 
     with mlflow.start_run():
         model = XGBClassifier(**final_params)

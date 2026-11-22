@@ -27,7 +27,7 @@ TEST_SIZE = 0.25
 RANDOM_STATE = 42
 
 
-def _make_config(tmp_path, extra_params=None):
+def _make_config(tmp_path, extra_params=None, training_overrides=None):
     params = {
         "n_estimators": 30,
         "max_depth": 3,
@@ -36,17 +36,20 @@ def _make_config(tmp_path, extra_params=None):
     }
     if extra_params:
         params.update(extra_params)
+    training = {
+        "test_size": TEST_SIZE,
+        "validation_size": 0.2,
+        "random_state": RANDOM_STATE,
+        "cv_folds": 3,
+        "optimize": False,
+        "n_trials": 1,
+    }
+    if training_overrides:
+        training.update(training_overrides)
     config = {
         "model": {"name": "xgboost_churn_test", "type": "xgboost", "params": params},
         "features": {"numerical": NUMERICAL, "categorical": CATEGORICAL, "target": "churn"},
-        "training": {
-            "test_size": TEST_SIZE,
-            "validation_size": 0.2,
-            "random_state": RANDOM_STATE,
-            "cv_folds": 3,
-            "optimize": False,
-            "n_trials": 1,
-        },
+        "training": training,
         "mlflow": {
             "experiment_name": "test_churn_weight",
             "tracking_uri": f"sqlite:///{tmp_path / 'mlflow.db'}",
@@ -117,3 +120,38 @@ def test_config_scale_pos_weight_overrides_the_computed_value(tmp_path, monkeypa
     train_module.train(str(config_path), str(data_path), "xgboost_churn_weight_override_test")
 
     assert seen == [1.0]
+
+
+def test_resolve_scale_pos_weight_prefers_the_configured_value():
+    y = pd.Series([0, 0, 0, 1])  # computed ratio would be 3.0
+    assert train_module.resolve_scale_pos_weight(1.0, y) == 1.0
+    assert train_module.resolve_scale_pos_weight(None, y) == pytest.approx(3.0)
+
+
+def test_config_scale_pos_weight_overrides_even_when_tuning_is_on(tmp_path, monkeypatch):
+    """A pinned scale_pos_weight has to survive `optimize: true`.
+
+    The optimize path starts from Optuna's best_params, which never carry
+    scale_pos_weight, so a value pinned in the config used to be dropped from
+    both the tuning objective and the final fit and silently replaced by the
+    computed ratio. Pinning 1 now turns reweighting off in every fit, tuning
+    folds included, not just when optimize is false.
+    """
+    monkeypatch.chdir(tmp_path)
+    config_path = _make_config(
+        tmp_path,
+        extra_params={"scale_pos_weight": 1.0},
+        training_overrides={"optimize": True, "n_trials": 1, "cv_folds": 2},
+    )
+
+    df = generate_churn_data(n_rows=400, seed=11)
+    data_path = tmp_path / "churn_data.csv"
+    df.to_csv(data_path, index=False)
+
+    seen = _capture_scale_pos_weight(monkeypatch)
+    train_module.train(str(config_path), str(data_path), "xgboost_churn_weight_optimize_test")
+
+    assert train_module.positive_class_weight(_training_labels(df)) > 1.0
+    # Every XGBoost fit (cross-validation folds plus the final model) must use
+    # the pinned 1.0, not the computed imbalance ratio.
+    assert seen and all(w == 1.0 for w in seen)
