@@ -192,23 +192,36 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
     final_params.setdefault("scale_pos_weight", pos_weight)
 
     with mlflow.start_run():
-        model = XGBClassifier(**final_params)
-
         if final_params.get("early_stopping_rounds"):
-            # Early stopping needs rows the model does not fit on. It used to
-            # watch the test set, which picks the boosting round that scores
-            # best on the same split the AUC below is reported from. Hold out
-            # a validation slice of the training rows instead.
-            X_fit, X_val, y_fit, y_val = train_test_split(
-                X_train,
+            # Early stopping reads a validation slice held out of the fit. Scaling
+            # and encoding that slice with a transform fit on all of X_train (the
+            # slice among them) leaks it into the stopping metric, the same way
+            # fitting the transform before the split leaked the test set. Fit a
+            # throwaway transform on the fit slice alone to choose the round count,
+            # then refit on every training row with that count and no early
+            # stopping, instead of shipping a model trained on the fit slice only.
+            X_fit_raw, X_val_raw, y_fit, y_val = train_test_split(
+                X_train_raw,
                 y_train,
                 test_size=cfg_train.get("validation_size", 0.2),
                 random_state=cfg_train["random_state"],
                 stratify=y_train,
             )
-            model.fit(X_fit, y_fit, eval_set=[(X_val, y_val)], verbose=False)
-        else:
-            model.fit(X_train, y_train, verbose=False)
+            es_transformer = ChurnFeatureTransformer(
+                numerical_cols=cfg_feat["numerical"],
+                categorical_cols=cfg_feat["categorical"],
+            )
+            X_fit = es_transformer.fit_transform(X_fit_raw)
+            X_val = es_transformer.transform(X_val_raw)
+            es_model = XGBClassifier(**final_params)
+            es_model.fit(X_fit, y_fit, eval_set=[(X_val, y_val)], verbose=False)
+
+            final_params = dict(final_params)
+            final_params.pop("early_stopping_rounds", None)
+            final_params["n_estimators"] = es_model.best_iteration + 1
+
+        model = XGBClassifier(**final_params)
+        model.fit(X_train, y_train, verbose=False)
 
         # Evaluate
         y_pred_proba = model.predict_proba(X_test)[:, 1]

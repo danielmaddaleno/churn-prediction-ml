@@ -3,7 +3,9 @@
 Two things used to leak the test set into training: the feature transformer
 was fit on the whole frame before the split, and early stopping watched the
 test set as its eval_set, so the reported AUC was scored on the same rows
-that chose the boosting round.
+that chose the boosting round. Early stopping now only picks the round count,
+on its own validation slice, and the shipped model refits on every training
+row with that count rather than on the fit slice alone.
 """
 
 import sys
@@ -87,20 +89,27 @@ def test_early_stopping_never_sees_the_test_rows(tmp_path, early_stopping_config
     monkeypatch.setattr(train_module, "XGBClassifier", SpyXGBClassifier)
     train_module.train(str(early_stopping_config), str(data_path), "xgboost_churn_split_test")
 
-    assert len(fit_calls) == 1
-    call = fit_calls[0]
-    assert call["eval_set"] is not None, "early stopping was configured but no eval_set was passed"
-
     X_train_raw, X_test_raw = _expected_split(df)
     held_out = set(X_test_raw.index)
+    train_rows = set(X_train_raw.index)
 
-    fit_rows = set(call["X"].index)
-    eval_rows = set(call["eval_set"][0][0].index)
+    # One fit searches for the boosting round on a held-out validation slice;
+    # the shipped model then refits on every training row with that round count.
+    search = [c for c in fit_calls if c["eval_set"] is not None]
+    refit = [c for c in fit_calls if c["eval_set"] is None]
+    assert len(search) == 1, "early stopping was configured but no eval_set fit was made"
+    assert len(refit) == 1, "the final model should refit once without early stopping"
 
+    fit_rows = set(search[0]["X"].index)
+    eval_rows = set(search[0]["eval_set"][0][0].index)
     assert not fit_rows & held_out
     assert not eval_rows & held_out
     assert eval_rows.isdisjoint(fit_rows)
-    assert fit_rows | eval_rows == set(X_train_raw.index)
+    assert fit_rows | eval_rows == train_rows
+
+    # The model that ships trains on every training row, none from the test split.
+    refit_rows = set(refit[0]["X"].index)
+    assert refit_rows == train_rows
 
 
 def test_transformer_is_fit_on_training_rows_only(tmp_path, early_stopping_config, monkeypatch):
