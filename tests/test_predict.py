@@ -215,3 +215,61 @@ def test_backtest_metrics_return_none_without_usable_labels():
     predictions = np.array([1, 1, 1])
 
     assert predict_module.backtest_metrics(y_true, probabilities, predictions) is None
+
+
+def test_threshold_sweep_values_match_a_hand_counted_grid():
+    # Four churners (0.9, 0.7, 0.55, 0.2) and four stayers (0.6, 0.4, 0.3, 0.1).
+    y_true = pd.Series([1, 1, 1, 1, 0, 0, 0, 0])
+    probabilities = np.array([0.9, 0.7, 0.55, 0.2, 0.6, 0.4, 0.3, 0.1])
+
+    sweep = predict_module.threshold_sweep(y_true, probabilities, thresholds=[0.5])
+
+    # At 0.5 the flagged set is {0.9, 0.7, 0.55 (churn), 0.6 (stayer)}: 3 of 4
+    # churners caught, 1 false positive, so precision 3/4 and recall 3/4.
+    row = sweep.loc[0.5]
+    assert row["n_flagged"] == 4
+    assert row["precision"] == pytest.approx(0.75)
+    assert row["recall"] == pytest.approx(0.75)
+
+
+def test_threshold_sweep_trades_recall_for_precision():
+    y_true = pd.Series([1, 1, 1, 1, 0, 0, 0, 0])
+    probabilities = np.array([0.9, 0.7, 0.55, 0.2, 0.6, 0.4, 0.3, 0.1])
+
+    sweep = predict_module.threshold_sweep(y_true, probabilities)
+
+    # Dropping the cutoff can only flag more customers and catch more churners.
+    assert sweep["n_flagged"].is_monotonic_decreasing
+    assert sweep["recall"].is_monotonic_decreasing
+
+
+def test_threshold_sweep_returns_none_for_a_single_class():
+    y_true = pd.Series([1, 1, 1])
+    probabilities = np.array([0.9, 0.8, 0.7])
+
+    assert predict_module.threshold_sweep(y_true, probabilities) is None
+
+
+def test_backtest_attaches_a_threshold_sweep(tmp_path, tiny_config, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    df = generate_churn_data(n_rows=300, seed=1)
+    train_path = tmp_path / "train.csv"
+    df.to_csv(train_path, index=False)
+
+    model_name = "xgboost_churn_sweep"
+    train_module.train(str(tiny_config), str(train_path), model_name)
+
+    scoring_path = tmp_path / "scoring.csv"
+    df.to_csv(scoring_path, index=False)
+
+    results = predict_module.predict(
+        str(scoring_path),
+        str(tmp_path / "out.csv"),
+        model_uri=f"models:/{model_name}/latest",
+        config_path=str(tiny_config),
+    )
+
+    sweep = results.attrs["metrics"]["threshold_sweep"]
+    assert list(sweep.columns) == ["precision", "recall", "f1", "n_flagged"]
+    assert sweep["recall"].is_monotonic_decreasing

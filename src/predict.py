@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import yaml
 from mlflow.exceptions import MlflowException
-from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.metrics import classification_report, precision_recall_fscore_support, roc_auc_score
 
 from data_loader import load_data
 
@@ -87,6 +87,51 @@ def backtest_metrics(
     return metrics
 
 
+DEFAULT_SWEEP_THRESHOLDS = tuple(round(0.1 * i, 2) for i in range(1, 10))  # 0.1 .. 0.9
+
+
+def threshold_sweep(
+    y_true: pd.Series,
+    probabilities: np.ndarray,
+    thresholds=DEFAULT_SWEEP_THRESHOLDS,
+) -> pd.DataFrame | None:
+    """Churn-class precision, recall and F1 at each candidate decision threshold.
+
+    predict.py scores at a single --threshold and backtest_metrics reports one
+    ROC-AUC, but that number ranks the model without saying where to set the
+    cutoff, and lowering it to trade precision for recall is the call churn work
+    turns on. Scoring the holdout's probabilities at a grid of thresholds lays
+    that trade out as a table, so the operating point comes off measured numbers.
+
+    Returns None when the holdout has no two-class label to score against, the
+    same cases where ROC-AUC is undefined.
+    """
+    labelled = y_true.notna().to_numpy()
+    y = y_true[labelled]
+    if y.empty or not set(y.unique()) <= {0, 1} or y.nunique() < 2:
+        return None
+
+    y = y.astype(int).to_numpy()
+    probs = probabilities[labelled]
+
+    rows = []
+    for threshold in thresholds:
+        preds = (probs >= threshold).astype(int)
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            y, preds, average="binary", pos_label=1, zero_division=0
+        )
+        rows.append(
+            {
+                "threshold": float(threshold),
+                "precision": float(precision),
+                "recall": float(recall),
+                "f1": float(f1),
+                "n_flagged": int(preds.sum()),
+            }
+        )
+    return pd.DataFrame(rows).set_index("threshold")
+
+
 def predict(
     input_path: str,
     output_path: str,
@@ -155,6 +200,10 @@ def predict(
             if "roc_auc" in metrics:
                 logger.info("Backtest ROC-AUC on %d labelled rows: %.4f", metrics["n_scored"], metrics["roc_auc"])
             logger.info("Backtest classification report:\n%s", metrics["classification_report"])
+            sweep = threshold_sweep(df["churn"], probabilities)
+            if sweep is not None:
+                metrics["threshold_sweep"] = sweep
+                logger.info("Churn-class precision/recall by threshold:\n%s", sweep.to_string())
             results.attrs["metrics"] = metrics
 
     return results

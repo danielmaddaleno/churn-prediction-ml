@@ -66,7 +66,7 @@ python src/predict.py --config configs/model_config.yaml --input path/to/new_cus
 python src/predict.py --config configs/model_config.yaml --input new_customers.csv --output predictions.csv --threshold 0.3
 ```
 
-If the scoring CSV happens to carry a `churn` column (a labelled holdout, not new customers), `predict.py` also backtests: it logs ROC-AUC and a classification report at the chosen threshold, so you can check a registered model against known outcomes without a separate script.
+If the scoring CSV happens to carry a `churn` column (a labelled holdout, not new customers), `predict.py` also backtests: it logs ROC-AUC and a classification report at the chosen threshold, so you can check a registered model against known outcomes without a separate script. It also prints churn-class precision, recall, and F1 at thresholds from 0.1 to 0.9, so the `--threshold` to run with can be read off the holdout instead of guessed. Recall climbs and precision drops as the cutoff falls; pick the row where the recall is worth the false positives it brings.
 
 ## How train and predict stay in sync
 
