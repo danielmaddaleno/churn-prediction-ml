@@ -68,6 +68,12 @@ python src/predict.py --config configs/model_config.yaml --input new_customers.c
 
 If the scoring CSV happens to carry a `churn` column (a labelled holdout, not new customers), `predict.py` also backtests: it logs ROC-AUC and a classification report at the chosen threshold, so you can check a registered model against known outcomes without a separate script. It also prints churn-class precision, recall, and F1 at thresholds from 0.1 to 0.9, so the `--threshold` to run with can be read off the holdout instead of guessed. Recall climbs and precision drops as the cutoff falls; pick the row where the recall is worth the false positives it brings.
 
+Pass `--metrics-output path/to/metrics.json` to save that backtest (ROC-AUC, the per-class report, and the full threshold sweep) as JSON, so a holdout evaluation can gate CI or be compared across registered model versions rather than scraped out of the logs:
+
+```bash
+python src/predict.py --config configs/model_config.yaml --input labelled_holdout.csv --output predictions.csv --metrics-output metrics.json
+```
+
 ## How train and predict stay in sync
 
 `train.py` wraps the fitted `ChurnFeatureTransformer` and the fitted `XGBClassifier` in a single `sklearn.Pipeline` and registers that pipeline with MLflow, not the bare model. `predict.py` loads the registered pipeline and passes it the same raw columns train.py started from, selected by name from the same config so an input file with extra columns still scores. That's deliberate: a model trained on transformed features (scaled numerics, encoded categoricals, derived columns like `tenure_bucket`) will silently produce wrong predictions if you serve it engineered-at-training-time-only features raw. Keeping the transform inside the artifact that gets loaded at inference time removes that failure mode.

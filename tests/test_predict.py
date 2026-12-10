@@ -5,6 +5,7 @@ An export carrying one extra column then reached xgboost, which failed with
 a message about DMatrix dtypes instead of about the file.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -273,3 +274,64 @@ def test_backtest_attaches_a_threshold_sweep(tmp_path, tiny_config, monkeypatch)
     sweep = results.attrs["metrics"]["threshold_sweep"]
     assert list(sweep.columns) == ["precision", "recall", "f1", "n_flagged"]
     assert sweep["recall"].is_monotonic_decreasing
+
+
+def test_metrics_output_writes_the_backtest_as_json(tmp_path, tiny_config, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    df = generate_churn_data(n_rows=300, seed=1)
+    train_path = tmp_path / "train.csv"
+    df.to_csv(train_path, index=False)
+
+    model_name = "xgboost_churn_metrics_json"
+    train_module.train(str(tiny_config), str(train_path), model_name)
+
+    scoring_path = tmp_path / "scoring.csv"
+    df.to_csv(scoring_path, index=False)
+
+    metrics_path = tmp_path / "metrics.json"
+    predict_module.predict(
+        str(scoring_path),
+        str(tmp_path / "out.csv"),
+        model_uri=f"models:/{model_name}/latest",
+        config_path=str(tiny_config),
+        threshold=0.4,
+        metrics_output=str(metrics_path),
+    )
+
+    payload = json.loads(metrics_path.read_text())
+    assert payload["threshold"] == 0.4
+    assert payload["n_scored"] == len(df)
+    assert 0.0 <= payload["roc_auc"] <= 1.0
+    assert "precision" in payload["classification_report"]
+    # The sweep survives the round trip as a list of per-threshold records, the
+    # DataFrame flattened so json.dump can write it.
+    sweep = payload["threshold_sweep"]
+    assert isinstance(sweep, list)
+    assert {"threshold", "precision", "recall", "f1", "n_flagged"} <= sweep[0].keys()
+
+
+def test_metrics_output_skipped_when_input_has_no_label(tmp_path, tiny_config, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    df = generate_churn_data(n_rows=200, seed=1)
+    train_path = tmp_path / "train.csv"
+    df.to_csv(train_path, index=False)
+
+    model_name = "xgboost_churn_metrics_nolabel"
+    train_module.train(str(tiny_config), str(train_path), model_name)
+
+    scoring_path = tmp_path / "scoring.csv"
+    df.drop(columns=["churn"]).to_csv(scoring_path, index=False)
+
+    metrics_path = tmp_path / "metrics.json"
+    predict_module.predict(
+        str(scoring_path),
+        str(tmp_path / "out.csv"),
+        model_uri=f"models:/{model_name}/latest",
+        config_path=str(tiny_config),
+        metrics_output=str(metrics_path),
+    )
+
+    # No label means no backtest, so there is nothing to write and no stray file.
+    assert not metrics_path.exists()

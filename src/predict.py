@@ -1,6 +1,7 @@
 """Inference pipeline for churn predictions."""
 
 import argparse
+import json
 import logging
 
 import mlflow
@@ -132,12 +133,34 @@ def threshold_sweep(
     return pd.DataFrame(rows).set_index("threshold")
 
 
+def metrics_payload(metrics: dict, threshold: float) -> dict:
+    """Make the in-memory backtest metrics JSON-serialisable.
+
+    threshold_sweep is a DataFrame and classification_report is a block of
+    text, so json.dump chokes on the metrics dict as it stands. Turn the sweep
+    into records and record the operating threshold the predictions were scored
+    at, so the written file reads on its own without the invoking command.
+    """
+    payload: dict = {
+        "threshold": float(threshold),
+        "n_scored": int(metrics["n_scored"]),
+        "classification_report": metrics["classification_report"],
+    }
+    if "roc_auc" in metrics:
+        payload["roc_auc"] = float(metrics["roc_auc"])
+    sweep = metrics.get("threshold_sweep")
+    if sweep is not None:
+        payload["threshold_sweep"] = sweep.reset_index().to_dict(orient="records")
+    return payload
+
+
 def predict(
     input_path: str,
     output_path: str,
     model_uri: str = "models:/xgboost_churn/latest",
     config_path: str = DEFAULT_CONFIG,
     threshold: float = 0.5,
+    metrics_output: str | None = None,
 ):
     """Generate churn predictions for new data.
 
@@ -192,6 +215,7 @@ def predict(
     # When the scoring input carries the true label (a labelled holdout rather
     # than new customers), report how the model did on it. The label is read
     # at the chosen threshold, so the report matches the churn_prediction column.
+    metrics = None
     if "churn" in df.columns:
         metrics = backtest_metrics(df["churn"], probabilities, predictions)
         if metrics is None:
@@ -205,6 +229,17 @@ def predict(
                 metrics["threshold_sweep"] = sweep
                 logger.info("Churn-class precision/recall by threshold:\n%s", sweep.to_string())
             results.attrs["metrics"] = metrics
+
+    # Persist the backtest so an evaluation can gate CI or be compared across
+    # model versions, instead of only reaching the logs. Nothing to write when
+    # the input had no label to score against.
+    if metrics_output:
+        if metrics is None:
+            logger.info("No 0/1 churn labels to backtest, so no metrics were written to %s", metrics_output)
+        else:
+            with open(metrics_output, "w") as f:
+                json.dump(metrics_payload(metrics, threshold), f, indent=2)
+            logger.info("Backtest metrics written to %s", metrics_output)
 
     return results
 
@@ -221,5 +256,11 @@ if __name__ == "__main__":
         default=0.5,
         help="churn probability at or above which a customer is labelled a churner",
     )
+    parser.add_argument(
+        "--metrics-output",
+        default=None,
+        help="write the backtest metrics (AUC, report, threshold sweep) to this JSON path "
+        "when the input carries a churn label",
+    )
     args = parser.parse_args()
-    predict(args.input, args.output, args.model_uri, args.config, args.threshold)
+    predict(args.input, args.output, args.model_uri, args.config, args.threshold, args.metrics_output)
