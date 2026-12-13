@@ -7,7 +7,9 @@ import mlflow
 import mlflow.sklearn
 import optuna
 import yaml
-from sklearn.metrics import classification_report, roc_auc_score
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.frozen import FrozenEstimator
+from sklearn.metrics import brier_score_loss, classification_report, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
@@ -100,6 +102,26 @@ def resolve_scale_pos_weight(configured, y_train) -> float:
     return positive_class_weight(y_train)
 
 
+def calibrate_model(model, X_cal, y_cal, method: str) -> CalibratedClassifierCV:
+    """Fit a post-hoc probability calibrator on a held-out slice.
+
+    scale_pos_weight buys recall by upweighting the churn class, but it pushes
+    the model's predicted probabilities above the real churn rate: the mean
+    predicted probability lands well over the base rate and the "high risk"
+    cut-offs fire on customers whose true churn is far lower. The ranking is
+    unharmed (ROC-AUC barely moves), so what suffers is churn_probability and
+    the risk tiers, which read the probability as a probability.
+
+    The model is frozen first, so calibration only learns the probability map
+    on the calibration slice and never refits or alters the trained trees.
+    ``method`` is "isotonic" (non-parametric, needs more rows) or "sigmoid"
+    (Platt scaling, steadier on small calibration sets).
+    """
+    calibrated = CalibratedClassifierCV(FrozenEstimator(model), method=method)
+    calibrated.fit(X_cal, y_cal)
+    return calibrated
+
+
 def build_study(random_state: int) -> optuna.Study:
     """Create the tuning study with a seeded sampler.
 
@@ -147,16 +169,32 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
         stratify=y,
     )
 
+    # Calibration, when on, needs a slice the final model never trains on, so
+    # hold one out of the training rows before anything is fit. Off (the
+    # default), the model trains on every training row as before.
+    calibration = cfg_train.get("calibration")
+    if calibration:
+        X_model_raw, X_cal_raw, y_model, y_cal = train_test_split(
+            X_train_raw,
+            y_train,
+            test_size=cfg_train.get("calibration_size", 0.2),
+            random_state=cfg_train["random_state"],
+            stratify=y_train,
+        )
+    else:
+        X_model_raw, y_model = X_train_raw, y_train
+
     transformer = ChurnFeatureTransformer(
         numerical_cols=cfg_feat["numerical"],
         categorical_cols=cfg_feat["categorical"],
     )
-    X_train = transformer.fit_transform(X_train_raw)
+    X_model = transformer.fit_transform(X_model_raw)
     X_test = transformer.transform(X_test_raw)
 
     # The class weight to train with, pinned in the config or computed from the
-    # split. Resolved once so tuning and the final fit use the same value.
-    pos_weight = resolve_scale_pos_weight(cfg_model["params"].get("scale_pos_weight"), y_train)
+    # rows the model fits on. Resolved once so tuning and the final fit use the
+    # same value.
+    pos_weight = resolve_scale_pos_weight(cfg_model["params"].get("scale_pos_weight"), y_model)
 
     # Hyperparameter optimization
     if cfg_train.get("optimize", False):
@@ -165,8 +203,8 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
         study.optimize(
             lambda trial: objective(
                 trial,
-                X_train_raw,
-                y_train,
+                X_model_raw,
+                y_model,
                 cfg_feat["numerical"],
                 cfg_feat["categorical"],
                 cfg_train["cv_folds"],
@@ -201,11 +239,11 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
             # then refit on every training row with that count and no early
             # stopping, instead of shipping a model trained on the fit slice only.
             X_fit_raw, X_val_raw, y_fit, y_val = train_test_split(
-                X_train_raw,
-                y_train,
+                X_model_raw,
+                y_model,
                 test_size=cfg_train.get("validation_size", 0.2),
                 random_state=cfg_train["random_state"],
-                stratify=y_train,
+                stratify=y_model,
             )
             es_transformer = ChurnFeatureTransformer(
                 numerical_cols=cfg_feat["numerical"],
@@ -221,14 +259,24 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
             final_params["n_estimators"] = es_model.best_iteration + 1
 
         model = XGBClassifier(**final_params)
-        model.fit(X_train, y_train, verbose=False)
+        model.fit(X_model, y_model, verbose=False)
+
+        # Wrap the trained model in a calibrator fit on the held-out slice when
+        # calibration is on; otherwise serve the model's own probabilities. The
+        # calibrator keeps the model's ranking and only reshapes the scores.
+        if calibration:
+            estimator = calibrate_model(model, transformer.transform(X_cal_raw), y_cal, calibration)
+        else:
+            estimator = model
 
         # Evaluate
-        y_pred_proba = model.predict_proba(X_test)[:, 1]
-        y_pred = model.predict(X_test)
+        y_pred_proba = estimator.predict_proba(X_test)[:, 1]
+        y_pred = estimator.predict(X_test)
         auc = roc_auc_score(y_test, y_pred_proba)
 
         logger.info("Test AUC-ROC: %.4f", auc)
+        if calibration:
+            logger.info("Test Brier score (%s calibration): %.4f", calibration, brier_score_loss(y_test, y_pred_proba))
         logger.info("\n%s", classification_report(y_test, y_pred))
 
         # Log to MLflow. We register the transformer and the model together
@@ -238,7 +286,7 @@ def train(config_path: str, input_path: str, model_name: str = "xgboost_churn"):
         inference_pipeline = Pipeline(
             [
                 ("features", transformer),
-                ("model", model),
+                ("model", estimator),
             ]
         )
 

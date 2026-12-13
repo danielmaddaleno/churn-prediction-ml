@@ -37,6 +37,13 @@ training:
   # of running 100 trials x 5-fold CV. Flip optimize to true to use it.
   optimize: false
   n_trials: 20
+  # Post-hoc probability calibration. scale_pos_weight lifts recall but
+  # inflates the predicted probabilities, so churn_probability and the risk
+  # tiers read higher than the real churn rate. Set to "isotonic" or
+  # "sigmoid" to fit a calibrator on a held-out slice; null ships the raw
+  # scores and leaves training unchanged.
+  calibration: null
+  calibration_size: 0.2
 
 mlflow:
   experiment_name: churn_prediction

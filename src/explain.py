@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import shap
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.pipeline import Pipeline
 
 from data_loader import load_data
@@ -18,6 +19,20 @@ DEFAULT_CONFIG = "configs/model_config.yaml"
 DEFAULT_MODEL_URI = "models:/xgboost_churn/latest"
 
 
+def _tree_estimator(estimator):
+    """Return the tree estimator shap.TreeExplainer can read.
+
+    With calibration on, train.py's final step is a CalibratedClassifierCV
+    wrapping the frozen tree, which TreeExplainer rejects. Calibration is a
+    monotonic reshape of the score, so the attributions belong to the tree
+    underneath; reach through to it. A plain estimator is returned unchanged.
+    """
+    if isinstance(estimator, CalibratedClassifierCV):
+        inner = estimator.calibrated_classifiers_[0].estimator
+        return getattr(inner, "estimator", inner)  # unwrap FrozenEstimator
+    return estimator
+
+
 def _tree_step_and_features(model, X: pd.DataFrame) -> tuple:
     """Reduce a fitted Pipeline to its tree step and the frame that step sees.
 
@@ -27,9 +42,9 @@ def _tree_step_and_features(model, X: pd.DataFrame) -> tuple:
     estimator is passed through with its features untouched.
     """
     if not isinstance(model, Pipeline):
-        return model, X
+        return _tree_estimator(model), X
 
-    estimator = model.steps[-1][1]
+    estimator = _tree_estimator(model.steps[-1][1])
 
     # Call the fitted transformers directly rather than slicing the pipeline:
     # ChurnFeatureTransformer keeps its state in self.scaler / self.label_encoders,
