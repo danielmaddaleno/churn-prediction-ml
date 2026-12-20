@@ -104,7 +104,7 @@ python src/explain.py --config configs/model_config.yaml --input data/raw/churn_
 
 The global summary lands in `shap_summary.png`. Add `--row N` to also print the top churn drivers for the customer at that position; drop it for the global summary alone. `make explain` runs this against the sample data.
 
-Use `--cohort` to rank the drivers for a segment of customers instead of one customer or the whole population. It takes a pandas query over the input columns:
+Use `--cohort` to rank the drivers for a segment of customers instead of one customer or the whole population. It reports `mean_abs_shap` (how much each feature moves the segment's churn score) and a signed `mean_shap` beside it: a positive value marks a feature pushing the segment toward churn, a negative one holds it back. The magnitude ranks the drivers and the sign shows which way each one pushes. It takes a pandas query over the input columns:
 
 ```bash
 python src/explain.py --config configs/model_config.yaml --input data/raw/churn_data.csv --cohort "tenure < 12"

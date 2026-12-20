@@ -118,6 +118,13 @@ def explain_local(model, X: pd.DataFrame, idx: int) -> dict:
 def explain_cohort(model, X: pd.DataFrame, cohort_mask: np.ndarray) -> pd.DataFrame:
     """Aggregate SHAP explanations for a cohort of customers.
 
+    Returns a feature table ranked by ``mean_abs_shap`` (how much the feature
+    moves this cohort's churn score) with a signed ``mean_shap`` beside it. The
+    sign is the direction: positive means the feature pushes the cohort toward
+    churn, negative means it holds the cohort back. Magnitude alone ranks the
+    drivers; the sign is what says whether a segment churns because of a feature
+    or in spite of it, which is the call a cohort analysis turns on.
+
     Raises:
         ValueError: If ``cohort_mask`` selects no rows.
     """
@@ -134,9 +141,14 @@ def explain_cohort(model, X: pd.DataFrame, cohort_mask: np.ndarray) -> pd.DataFr
     explainer = shap.TreeExplainer(estimator)
     shap_values = explainer.shap_values(X_features)
 
-    mean_abs_shap = pd.DataFrame(np.abs(shap_values), columns=X_features.columns).mean().sort_values(ascending=False)
-
-    return mean_abs_shap.to_frame("mean_abs_shap")
+    shap_frame = pd.DataFrame(shap_values, columns=X_features.columns)
+    summary = pd.DataFrame(
+        {
+            "mean_abs_shap": shap_frame.abs().mean(),
+            "mean_shap": shap_frame.mean(),
+        }
+    )
+    return summary.sort_values("mean_abs_shap", ascending=False)
 
 
 def cohort_mask_from_query(df: pd.DataFrame, query: str) -> np.ndarray:

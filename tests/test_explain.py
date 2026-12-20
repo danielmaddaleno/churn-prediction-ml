@@ -92,11 +92,16 @@ def test_explain_cohort_runs_on_the_registered_pipeline(fitted_pipeline, feature
 
     result = explain_cohort(fitted_pipeline, feature_frame, mask)
 
-    assert list(result.columns) == ["mean_abs_shap"]
+    assert list(result.columns) == ["mean_abs_shap", "mean_shap"]
     assert set(result.index) == set(NUMERICAL + CATEGORICAL + ENGINEERED)
     assert (result["mean_abs_shap"] >= 0).all()
     assert result["mean_abs_shap"].notna().all()
     assert result["mean_abs_shap"].is_monotonic_decreasing
+
+    # The signed mean carries the direction; its magnitude can never exceed the
+    # mean of the absolute values, so this holds feature by feature.
+    assert result["mean_shap"].notna().all()
+    assert (result["mean_shap"].abs() <= result["mean_abs_shap"] + 1e-9).all()
 
 
 def test_explain_cohort_empty_mask_raises(fitted_pipeline, feature_frame):
@@ -122,11 +127,38 @@ def test_cohort_ranking_matches_a_manual_shap_pass(fitted_pipeline, feature_fram
     mask = (feature_frame["tenure"] > 40).to_numpy()
     transformed = fitted_pipeline.named_steps["features"].transform(feature_frame[mask])
     expected = shap.TreeExplainer(fitted_pipeline.named_steps["model"]).shap_values(transformed)
-    expected_means = pd.DataFrame(np.abs(expected), columns=transformed.columns).mean()
+    expected_abs = pd.DataFrame(np.abs(expected), columns=transformed.columns).mean()
+    expected_signed = pd.DataFrame(expected, columns=transformed.columns).mean()
 
     result = explain_cohort(fitted_pipeline, feature_frame, mask)
     pd.testing.assert_series_equal(
         result["mean_abs_shap"].sort_index(),
-        expected_means.sort_index(),
+        expected_abs.sort_index(),
         check_names=False,
     )
+    pd.testing.assert_series_equal(
+        result["mean_shap"].sort_index(),
+        expected_signed.sort_index(),
+        check_names=False,
+    )
+
+
+def test_cohort_signed_mean_reads_the_dominant_direction(fitted_pipeline, feature_frame):
+    """For a short-tenure segment, tenure should carry a consistent sign: the
+    whole point of the signed column is to tell churn-driving features from
+    protective ones, so its sign has to match each customer's own contribution
+    when they all agree."""
+    import shap
+
+    mask = (feature_frame["tenure"] < 6).to_numpy()
+    assert mask.sum() > 1
+
+    transformed = fitted_pipeline.named_steps["features"].transform(feature_frame[mask])
+    per_customer = shap.TreeExplainer(fitted_pipeline.named_steps["model"]).shap_values(transformed)
+    tenure_contribs = pd.DataFrame(per_customer, columns=transformed.columns)["tenure"]
+
+    result = explain_cohort(fitted_pipeline, feature_frame, mask)
+    if (tenure_contribs > 0).all():
+        assert result.loc["tenure", "mean_shap"] > 0
+    elif (tenure_contribs < 0).all():
+        assert result.loc["tenure", "mean_shap"] < 0

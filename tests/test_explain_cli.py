@@ -100,10 +100,11 @@ def test_cli_returns_cohort_drivers(tmp_path, tiny_config, monkeypatch):
         ]
     )
 
-    assert list(result.columns) == ["mean_abs_shap"]
+    assert list(result.columns) == ["mean_abs_shap", "mean_shap"]
     assert set(result.index) == set(NUMERICAL + CATEGORICAL + ENGINEERED)
     assert (result["mean_abs_shap"] >= 0).all()
     assert result["mean_abs_shap"].is_monotonic_decreasing
+    assert (result["mean_shap"].abs() <= result["mean_abs_shap"] + 1e-9).all()
 
 
 def test_cli_empty_cohort_raises(tmp_path, tiny_config, monkeypatch):
