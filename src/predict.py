@@ -245,6 +245,14 @@ def predict(
 
 
 if __name__ == "__main__":
+    # Every result this script reports (risk distribution, backtest ROC-AUC,
+    # the threshold sweep) goes through logger.info. Without a handler on the
+    # root logger those records are dropped at the default WARNING level, so
+    # `make eval` and the README's own invocation printed nothing. Configure
+    # logging here, in the script path only, so importing the module stays
+    # side-effect-free for predict()'s callers and the tests.
+    logging.basicConfig(level=logging.INFO)
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", default="predictions.csv")

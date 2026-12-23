@@ -6,12 +6,15 @@ a message about DMatrix dtypes instead of about the file.
 """
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -19,6 +22,8 @@ from make_sample_data import generate_churn_data  # noqa: E402
 
 import predict as predict_module  # noqa: E402
 import train as train_module  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_feature_columns_come_from_the_config(tiny_config):
@@ -335,3 +340,54 @@ def test_metrics_output_skipped_when_input_has_no_label(tmp_path, tiny_config, m
 
     # No label means no backtest, so there is nothing to write and no stray file.
     assert not metrics_path.exists()
+
+
+def test_cli_prints_the_backtest_it_reports(tmp_path, tiny_config, monkeypatch):
+    """Running predict.py as a script (how `make eval` and the README invoke it)
+    must put its results on the console.
+
+    The backtest ROC-AUC, the risk distribution and the threshold sweep all go
+    through logger.info. The script left the root logger unconfigured, so at the
+    default WARNING level every one of those records was discarded and the
+    command printed nothing. Driving the entry point through a subprocess is the
+    only path that catches that: calling predict() directly, as the other tests
+    do, never touches the script's logging setup.
+    """
+    monkeypatch.chdir(tmp_path)
+
+    df = generate_churn_data(n_rows=200, seed=1)
+    data_path = tmp_path / "churn_data.csv"
+    df.to_csv(data_path, index=False)
+
+    model_name = "xgboost_churn_cli_logs"
+    train_module.train(str(tiny_config), str(data_path), model_name)
+
+    tracking_uri = yaml.safe_load(tiny_config.read_text())["mlflow"]["tracking_uri"]
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+        "MLFLOW_TRACKING_URI": tracking_uri,
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "src" / "predict.py"),
+            "--config",
+            str(tiny_config),
+            "--input",
+            str(data_path),
+            "--output",
+            str(tmp_path / "predictions.csv"),
+            "--model-uri",
+            f"models:/{model_name}/latest",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    console = result.stdout + result.stderr
+    assert "Risk distribution" in console
+    assert "Backtest ROC-AUC" in console
+    assert "precision/recall by threshold" in console

@@ -225,4 +225,11 @@ def main(argv: list[str] | None = None) -> dict | pd.DataFrame | None:
 
 
 if __name__ == "__main__":
+    # The cohort and local driver tables, and the "summary saved to" line, are
+    # emitted through logger.info. With no handler on the root logger they sit
+    # below the default WARNING threshold and never print, so `make explain`
+    # and `make explain-cohort` ran silently. Configure logging on the script
+    # path only, leaving main()'s callers (the CLI tests) unaffected.
+    logging.basicConfig(level=logging.INFO)
+
     main()

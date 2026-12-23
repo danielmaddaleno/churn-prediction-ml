@@ -7,10 +7,13 @@ predict.py scores, so these tests train a tiny model, register it, then drive
 the CLI the way `make explain` does.
 """
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -18,6 +21,8 @@ from make_sample_data import generate_churn_data  # noqa: E402
 
 import explain as explain_module  # noqa: E402
 import train as train_module  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 NUMERICAL = ["tenure", "monthly_charges", "total_charges", "num_support_tickets", "avg_monthly_usage"]
 CATEGORICAL = ["contract_type", "payment_method"]
@@ -170,3 +175,45 @@ def test_cli_names_a_missing_feature_column(tmp_path, tiny_config, monkeypatch):
                 str(tmp_path / "summary.png"),
             ]
         )
+
+
+def test_cli_prints_the_cohort_drivers_it_computes(tmp_path, tiny_config, monkeypatch):
+    """`make explain-cohort` runs explain.py as a script, and the segment's
+    driver table is the whole output. It reaches the console only through
+    logger.info, which the script never gave the root logger a handler for, so
+    the command ran to completion and printed nothing. Only invoking the entry
+    point as a subprocess exercises that path; main() called in-process does
+    not configure the script's logging."""
+    monkeypatch.chdir(tmp_path)
+    data_path = _train_tiny_model(tmp_path, tiny_config, "xgboost_churn_cli_cohort_logs")
+
+    tracking_uri = yaml.safe_load(tiny_config.read_text())["mlflow"]["tracking_uri"]
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT / "src"),
+        "MLFLOW_TRACKING_URI": tracking_uri,
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "src" / "explain.py"),
+            "--config",
+            str(tiny_config),
+            "--input",
+            str(data_path),
+            "--model-uri",
+            "models:/xgboost_churn_cli_cohort_logs/latest",
+            "--output",
+            str(tmp_path / "summary.png"),
+            "--cohort",
+            "tenure < 12",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    console = result.stdout + result.stderr
+    assert "churn drivers" in console
+    assert "mean_abs_shap" in console
